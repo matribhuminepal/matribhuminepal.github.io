@@ -1,0 +1,59 @@
+# Publishes the website. The website files arrive locked (site.tar.gz.enc); they are unlocked here with the
+# secret key SITE_BUNDLE_KEY and handed to GitHub Pages. Runs whenever a new locked copy is pushed.
+name: publish website
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write          # to delete the temporary unlocked copy after publishing
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unlock the website files
+        if: hashFiles('site.tar.gz.enc') != ''
+        env:
+          BUNDLE_KEY: ${{ secrets.SITE_BUNDLE_KEY }}
+        run: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BUNDLE_KEY -in site.tar.gz.enc | tar -xz
+      - uses: actions/upload-pages-artifact@v3
+        if: hashFiles('site.tar.gz.enc') != ''
+        with:
+          path: bundle/site
+      - id: deploy
+        if: hashFiles('site.tar.gz.enc') != ''
+        uses: actions/deploy-pages@v4
+      - name: Delete the temporary unlocked copy from this run
+        if: always() && hashFiles('site.tar.gz.enc') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" && echo "deleted the temporary copy"
+          done
+      - name: Tell Bing and other IndexNow search engines which pages changed
+        if: hashFiles('site.tar.gz.enc') != ''
+        continue-on-error: true
+        run: |
+          KEY=$(ls bundle/site | grep -E '^[0-9a-f]{32}\.txt$' | head -1 | sed 's/\.txt$//')
+          if [ -z "$KEY" ] || [ ! -s bundle/changed.txt ]; then echo "nothing to send"; exit 0; fi
+          for i in $(seq 1 30); do [ "$(curl -s "https://matribhuminepal.github.io/$KEY.txt")" = "$KEY" ] && break; sleep 10; done
+          jq -n --arg k "$KEY" --rawfile u bundle/changed.txt '{host: "matribhuminepal.github.io", key: $k,
+            keyLocation: ("https://matribhuminepal.github.io/" + $k + ".txt"),
+            urlList: ($u | split("\n") | map(select(length > 0)) | .[:10000])}' > body.json
+          curl -s -o /dev/null -w "IndexNow: $(jq '.urlList | length' body.json) addresses, answer %{http_code}\n" \
+            -H "Content-Type: application/json; charset=utf-8" --data @body.json https://api.indexnow.org/indexnow
